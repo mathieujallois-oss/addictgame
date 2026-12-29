@@ -77,10 +77,9 @@ private data class Enemy(
 private data class Bullet(
     var x: Float, var y: Float, var vx: Float, var vy: Float,
     var dmg: Float, var friendly: Boolean, var r: Float,
-    var life: Float = 1.6f, var crit: Boolean = false
-) {
-    val hit: MutableSet<Enemy> = mutableSetOf()
-}
+    var life: Float = 1.6f, var crit: Boolean = false,
+    var hitCount: Int = 0, var hitA: Enemy? = null, var hitB: Enemy? = null
+)
 
 private data class Gem(var x: Float, var y: Float, var vx: Float, var vy: Float, var value: Int)
 
@@ -128,6 +127,7 @@ private val CARDS = listOf(
     CardDef("CLONE", 4, "✦", "Orbes gardiennes 12 s", 0xFFC8FF4E.toInt(), 2)
 )
 
+private val DECO_CARDS = intArrayOf(1, 0, 2, 9, 4)
 private val META_NAMES = listOf("Vitalité", "Puissance", "Vitesse", "Aimant", "Énergie")
 private val META_DESCS = listOf(
     "+20 vie max par niveau", "+12% dégâts par niveau",
@@ -139,10 +139,26 @@ private class GameView(context: Context) : View(context) {
 
     private val prefs = context.getSharedPreferences("prisma", Context.MODE_PRIVATE)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tmpPath = Path()
+    private val tmpRect = RectF()
+    private val tmpRect2 = RectF()
+    private var titleShader: LinearGradient? = null
+    private var vibrator: Vibrator? = null
+    private var frameCounter = 0
+    private var lastToneNs = 0L
+    private var lastMoodKey = -1
+    private val hsv = FloatArray(3)
+    private val cardDescCache = arrayOfNulls<List<String>>(12)
+    private var cardDescWidth = 0f
     private val rnd = Random(System.nanoTime())
     private var tone: ToneGenerator? = null
     private var musicTrack: AudioTrack? = null
     @Volatile private var musicRunning = false
+    @Volatile private var musicStarting = false
+    @Volatile private var musicGeneration = 0
+    @Volatile private var musicSamples: ShortArray? = null
+    @Volatile private var sfxReady = false
+    @Volatile private var sfxStarting = false
     private var musicThread: Thread? = null
     private var musicRate = 0f
     private var musicVolume = -1f
@@ -259,6 +275,7 @@ private class GameView(context: Context) : View(context) {
         } catch (e: Exception) {
             tone = null
         }
+        if (soundOn) ensureSfx()
     }
 
     private fun safeInt(key: String, def: Int): Int =
@@ -276,6 +293,10 @@ private class GameView(context: Context) : View(context) {
     fun autoPause() {
         if (screen == Screen.PLAY) screen = Screen.PAUSE
         lastNs = 0L
+        if (musicStarting) {
+            musicGeneration++
+            musicStarting = false
+        }
         try {
             musicTrack?.pause()
         } catch (e: Exception) {
@@ -310,6 +331,11 @@ private class GameView(context: Context) : View(context) {
             0f, 0f, 0f, h,
             intArrayOf(0xFF160A38.toInt(), 0xFF0B0620.toInt(), 0xFF1D0A2E.toInt()),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        titleShader = LinearGradient(
+            w / 2f - 150f * u, 0f, w / 2f + 150f * u, 0f,
+            intArrayOf(0xFF22E6C8.toInt(), 0xFF54D8FF.toInt(), 0xFFFF3E9A.toInt(), 0xFFFFD23E.toInt()),
+            null, Shader.TileMode.CLAMP
         )
         if (px == 0f) {
             px = w / 2f
@@ -410,6 +436,9 @@ private class GameView(context: Context) : View(context) {
 
     private fun playTone(type: Int, ms: Int) {
         if (!soundOn) return
+        val now = System.nanoTime()
+        if (now - lastToneNs < 55_000_000L) return
+        lastToneNs = now
         try {
             tone?.startTone(type, ms)
         } catch (e: Exception) {
@@ -425,28 +454,32 @@ private class GameView(context: Context) : View(context) {
      * rapprochés puissent se chevaucher sans se couper.
      */
     private fun ensureSfx() {
-        if (enemyHitTracks.isNotEmpty() && critHitTracks.isNotEmpty() &&
-            playerHurtTracks.isNotEmpty() && jingleTrack != null
-        ) return
-        releaseSfx()
-        try {
-            val sampleRate = 22050
-            val enemySamples = buildEnemyHitSamples(sampleRate, false)
-            val critSamples = buildEnemyHitSamples(sampleRate, true)
-            val playerSamples = buildPlayerHurtSamples(sampleRate)
-            repeat(6) {
-                createStaticTrack(enemySamples, sampleRate)?.let { enemyHitTracks.add(it) }
-            }
-            repeat(3) {
-                createStaticTrack(critSamples, sampleRate)?.let { critHitTracks.add(it) }
-            }
-            repeat(2) {
+        if (sfxReady || sfxStarting) return
+        sfxStarting = true
+        // Synthese et creation des pistes hors fil principal : sur certains
+        // Samsung, le faire dans onDraw/onTouch gelait l'image (voire ANR).
+        Thread {
+            try {
+                val sampleRate = 22050
+                val enemySamples = buildEnemyHitSamples(sampleRate, false)
+                val critSamples = buildEnemyHitSamples(sampleRate, true)
+                val playerSamples = buildPlayerHurtSamples(sampleRate)
+                val jingleSamples = buildJingleSamples(sampleRate)
+                repeat(4) {
+                    createStaticTrack(enemySamples, sampleRate)?.let { enemyHitTracks.add(it) }
+                }
+                repeat(2) {
+                    createStaticTrack(critSamples, sampleRate)?.let { critHitTracks.add(it) }
+                }
                 createStaticTrack(playerSamples, sampleRate)?.let { playerHurtTracks.add(it) }
+                jingleTrack = createStaticTrack(jingleSamples, sampleRate)
+                sfxReady = enemyHitTracks.isNotEmpty()
+            } catch (e: Exception) {
+                sfxReady = false
+            } finally {
+                sfxStarting = false
             }
-            jingleTrack = createStaticTrack(buildJingleSamples(sampleRate), sampleRate)
-        } catch (e: Exception) {
-            releaseSfx()
-        }
+        }.apply { isDaemon = true; name = "prisma-sfx"; start() }
     }
 
     private fun createStaticTrack(samples: ShortArray, sampleRate: Int): AudioTrack? {
@@ -593,17 +626,18 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun stopSfxPlayback() {
-        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks) +
-            listOfNotNull(jingleTrack?.let { listOf(it) })
-        for (pool in pools) {
-            for (track in pool) {
-                try {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
-                    track.setPlaybackHeadPosition(0)
-                } catch (e: Exception) {
-                    // Piste déjà libérée ou périphérique audio indisponible.
-                }
-            }
+        for (track in enemyHitTracks) stopTrack(track)
+        for (track in critHitTracks) stopTrack(track)
+        for (track in playerHurtTracks) stopTrack(track)
+        jingleTrack?.let { stopTrack(it) }
+    }
+
+    private fun stopTrack(track: AudioTrack) {
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+            track.setPlaybackHeadPosition(0)
+        } catch (e: Exception) {
+            // Piste déjà libérée ou périphérique audio indisponible.
         }
     }
 
@@ -615,17 +649,13 @@ private class GameView(context: Context) : View(context) {
             // Libération déjà effectuée.
         }
         jingleTrack = null
-        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks)
-        for (pool in pools) {
-            for (track in pool) {
-                try {
-                    track.release()
-                } catch (e: Exception) {
-                    // Libération déjà effectuée.
-                }
-            }
-            pool.clear()
-        }
+        sfxReady = false
+        for (track in enemyHitTracks) try { track.release() } catch (e: Exception) { }
+        for (track in critHitTracks) try { track.release() } catch (e: Exception) { }
+        for (track in playerHurtTracks) try { track.release() } catch (e: Exception) { }
+        enemyHitTracks.clear()
+        critHitTracks.clear()
+        playerHurtTracks.clear()
         enemyHitTrackIndex = 0
         critHitTrackIndex = 0
         playerHurtTrackIndex = 0
@@ -638,76 +668,95 @@ private class GameView(context: Context) : View(context) {
      */
     private fun ensureMusic() {
         if (!soundOn) return
-        try {
-            val existing = musicTrack
-            if (existing != null && musicRunning) {
+        val existing = musicTrack
+        if (existing != null && musicRunning) {
+            try {
                 if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) existing.play()
-                updateMusicMood()
-                return
+            } catch (e: Exception) {
+                // Piste devenue invalide : on repartira au prochain appel.
+                musicRunning = false
+                musicTrack = null
             }
-            // MODE_STREAM, pas MODE_STATIC : l'ancienne boucle statique de
-            // plus d'un demi-mega-octet etait refusee silencieusement par
-            // certains telephones, d'ou une musique totalement inaudible.
-            // Ici un fil dedie alimente la piste en continu, comme un
-            // lecteur de musique ordinaire.
-            val sampleRate = 44100
-            val samples = buildMusicLoop(sampleRate)
-            val minBuffer = AudioTrack.getMinBufferSize(
-                sampleRate, AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(max(minBuffer * 2, 16384))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                track.release()
-                return
-            }
-            musicTrack = track
-            musicRate = 0f
-            musicVolume = -1f
-            musicRunning = true
             updateMusicMood()
-            track.play()
-            musicThread = Thread {
-                var pos = 0
-                while (musicRunning && musicTrack === track) {
-                    val chunk = min(2048, samples.size - pos)
-                    val written = try {
-                        track.write(samples, pos, chunk)
-                    } catch (e: Exception) {
-                        -1
-                    }
-                    if (written <= 0) break
-                    pos += written
-                    if (pos >= samples.size) pos = 0
-                }
-            }.apply {
-                isDaemon = true
-                name = "prisma-music"
-                start()
-            }
-        } catch (e: Exception) {
-            musicRunning = false
-            musicTrack = null
+            return
         }
+        if (musicStarting) return
+        musicStarting = true
+        val generation = ++musicGeneration
+        // La boucle est synthetisee UNE fois, hors fil principal, puis
+        // alimentee en continu (MODE_STREAM) par un fil dedie. Avant, la
+        // synthese bloquait l'interface a l'ouverture et a chaque toucher
+        // si la piste avait echoue : gros gels, parfois force close.
+        Thread {
+            try {
+                val sampleRate = 32000
+                val samples = musicSamples ?: buildMusicLoop(sampleRate).also { musicSamples = it }
+                if (generation != musicGeneration || !soundOn) return@Thread
+                val minBuffer = AudioTrack.getMinBufferSize(
+                    sampleRate, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(max(minBuffer * 2, 16384))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                if (track.state != AudioTrack.STATE_INITIALIZED ||
+                    generation != musicGeneration || !soundOn
+                ) {
+                    track.release()
+                    return@Thread
+                }
+                musicTrack = track
+                musicRate = 0f
+                musicVolume = -1f
+                lastMoodKey = -1
+                musicRunning = true
+                updateMusicMood()
+                track.play()
+                musicThread = Thread {
+                    var pos = 0
+                    while (musicRunning && musicTrack === track) {
+                        val chunk = min(4096, samples.size - pos)
+                        val written = try {
+                            track.write(samples, pos, chunk)
+                        } catch (e: Exception) {
+                            -1
+                        }
+                        if (written <= 0) break
+                        pos += written
+                        if (pos >= samples.size) pos = 0
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "prisma-music"
+                    priority = Thread.NORM_PRIORITY - 1
+                    start()
+                }
+            } catch (e: Exception) {
+                musicRunning = false
+                musicTrack = null
+            } finally {
+                if (generation == musicGeneration) musicStarting = false
+            }
+        }.apply { isDaemon = true; name = "prisma-music-build"; start() }
     }
 
     private fun stopMusic() {
+        musicGeneration++
+        musicStarting = false
         musicRunning = false
         try {
             musicTrack?.pause()
@@ -724,6 +773,9 @@ private class GameView(context: Context) : View(context) {
 
     private fun updateMusicMood() {
         val track = musicTrack ?: return
+        val moodKey = screen.ordinal * 2 + if (fever()) 1 else 0
+        if (moodKey == lastMoodKey) return
+        lastMoodKey = moodKey
         val targetRate = when (screen) {
             Screen.PLAY -> if (fever()) 1.07f else 1.0f
             Screen.LEVELUP -> 0.96f
@@ -739,7 +791,7 @@ private class GameView(context: Context) : View(context) {
         }
         try {
             if (abs(targetRate - musicRate) > 0.001f) {
-                track.setPlaybackRate((44100f * targetRate).toInt())
+                track.setPlaybackRate((32000f * targetRate).toInt())
                 musicRate = targetRate
             }
             if (abs(targetVolume - musicVolume) > 0.001f) {
@@ -846,8 +898,10 @@ private class GameView(context: Context) : View(context) {
 
     private fun buzz(ms: Long) {
         try {
-            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            vib?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            if (vibrator == null) {
+                vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (e: Exception) {
             // Vibration optionnelle.
         }
@@ -862,6 +916,7 @@ private class GameView(context: Context) : View(context) {
         lastNs = now
         dt = dt.coerceIn(0f, 0.05f)
         anim += dt
+        frameCounter++
         if (screen == Screen.PLAY) {
             if (hitstop > 0f) {
                 hitstop -= dt
@@ -1071,16 +1126,16 @@ private class GameView(context: Context) : View(context) {
             spawnBoss()
         }
         spawnT -= dt
-        if (spawnT <= 0f && enemies.size < 85) {
+        if (spawnT <= 0f && enemies.size < 72) {
             val interval = max(0.32f, 1.12f - runTime * 0.0075f)
             spawnT = interval
             val batch = 1 + (runTime / 42f).toInt().coerceAtMost(4)
             repeat(batch) { spawnEnemy() }
         }
-        if (spawnQueue.isNotEmpty()) {
-            enemies.addAll(spawnQueue)
-            spawnQueue.clear()
+        while (spawnQueue.isNotEmpty() && enemies.size < 76) {
+            enemies.add(spawnQueue.removeAt(spawnQueue.lastIndex))
         }
+        if (enemies.size >= 76) spawnQueue.clear()
     }
 
     private fun spawnPos(): Pair<Float, Float> {
@@ -1090,6 +1145,14 @@ private class GameView(context: Context) : View(context) {
             1 -> Pair(rnd.nextFloat() * w, arenaBottom() + 24f * u)
             2 -> Pair(-24f * u, arenaTop() + rnd.nextFloat() * (arenaBottom() - arenaTop()))
             else -> Pair(w + 24f * u, arenaTop() + rnd.nextFloat() * (arenaBottom() - arenaTop()))
+        }
+    }
+
+    private fun spawnQueuedEnemy() {
+        val before = enemies.size
+        spawnEnemy()
+        if (enemies.size > before) {
+            spawnQueue.add(enemies.removeAt(enemies.lastIndex))
         }
     }
 
@@ -1191,7 +1254,7 @@ private class GameView(context: Context) : View(context) {
                                 Bullet(e.x, e.y, cos(a) * 185f * u, sin(a) * 185f * u, 13f, false, 7f * u, 4f)
                             )
                         }
-                        if (enemies.size < 70) repeat(3) { spawnEnemy() }
+                        if (enemies.size + spawnQueue.size < 70) repeat(3) { spawnQueuedEnemy() }
                         playTone(ToneGenerator.TONE_CDMA_SOFT_ERROR_LITE, 90)
                     } else {
                         e.shootT = 2.3f + rnd.nextFloat()
@@ -1211,21 +1274,27 @@ private class GameView(context: Context) : View(context) {
                 e.vy -= dy / dist * 190f * u
             }
         }
-        // Séparation douce pour éviter les piles illisibles.
-        for (i in enemies.indices) {
-            val a = enemies[i]
-            if (a.hp <= 0f) continue
-            for (j in i + 1 until enemies.size) {
-                val b = enemies[j]
-                if (b.hp <= 0f) continue
-                val dx = b.x - a.x
-                val dy = b.y - a.y
-                val d = hypot(dx, dy)
-                val minD = (a.r + b.r) * 0.82f
-                if (d in 0.01f..minD) {
-                    val push = (minD - d) / d * 0.32f
-                    if (!a.boss) { a.x -= dx * push; a.y -= dy * push }
-                    if (!b.boss) { b.x += dx * push; b.y += dy * push }
+        // Séparation douce, une image sur deux (poussée doublée) et rejet
+        // rapide par axe : c'était le poste O(n²) le plus coûteux.
+        if (frameCounter % 2 == 0) {
+            for (i in enemies.indices) {
+                val a = enemies[i]
+                if (a.hp <= 0f) continue
+                for (j in i + 1 until enemies.size) {
+                    val b = enemies[j]
+                    if (b.hp <= 0f) continue
+                    val minD = (a.r + b.r) * 0.82f
+                    val dx = b.x - a.x
+                    if (dx > minD || dx < -minD) continue
+                    val dy = b.y - a.y
+                    if (dy > minD || dy < -minD) continue
+                    val d2 = dx * dx + dy * dy
+                    if (d2 > 0.0001f && d2 < minD * minD) {
+                        val d = sqrt(d2)
+                        val push = (minD - d) / d * 0.64f
+                        if (!a.boss) { a.x -= dx * push; a.y -= dy * push }
+                        if (!b.boss) { b.x += dx * push; b.y += dy * push }
+                    }
                 }
             }
         }
@@ -1249,6 +1318,9 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun updateBullets(dt: Float) {
+        // Plafond dur : cadence + multi-tir + furie ne doivent jamais
+        // transformer la boucle de collision en goulot.
+        while (bullets.size > 220) bullets.removeAt(0)
         val it = bullets.iterator()
         while (it.hasNext()) {
             val b = it.next()
@@ -1259,18 +1331,26 @@ private class GameView(context: Context) : View(context) {
                 b.y < arenaTop() - 60f * u || b.y > arenaBottom() + 40f * u
             if (!dead && b.friendly) {
                 for (e in enemies) {
-                    if (e.hp > 0f && e !in b.hit && hypot(e.x - b.x, e.y - b.y) < e.r + b.r) {
-                        b.hit.add(e)
+                    if (e.hp <= 0f || e === b.hitA || e === b.hitB) continue
+                    val dx = e.x - b.x
+                    val dy = e.y - b.y
+                    val rr = e.r + b.r
+                    if (dx * dx + dy * dy < rr * rr) {
+                        if (b.hitA == null) b.hitA = e else b.hitB = e
+                        b.hitCount++
                         val l = max(1f, hypot(b.vx, b.vy))
                         damageEnemy(e, b.dmg, b.vx / l * 90f * u, b.vy / l * 90f * u, b.crit)
-                        if (b.hit.size >= 1 + multishot / 3) {
+                        if (b.hitCount >= 1 + multishot / 3) {
                             dead = true
                             break
                         }
                     }
                 }
             } else if (!dead && !b.friendly) {
-                if (hypot(px - b.x, py - b.y) < 20f * u + b.r && invulnT <= 0f && dashT <= 0f) {
+                val pdx = px - b.x
+                val pdy = py - b.y
+                val prr = 20f * u + b.r
+                if (pdx * pdx + pdy * pdy < prr * prr && invulnT <= 0f && dashT <= 0f) {
                     hurtPlayer(b.dmg)
                     dead = true
                 }
@@ -1371,7 +1451,7 @@ private class GameView(context: Context) : View(context) {
             )
             val gemCount = if (e.boss) 14 else if (e.elite) 6 else if (rnd.nextFloat() < 0.72f) 1 else 0
             repeat(gemCount) {
-                if (gems.size < 220) {
+                if (gems.size < 160) {
                     gems.add(
                         Gem(
                             e.x, e.y,
@@ -1412,12 +1492,14 @@ private class GameView(context: Context) : View(context) {
 
     private fun nearestEnemy(x: Float, y: Float, range: Float): Enemy? {
         var bestE: Enemy? = null
-        var bestD = range
+        var bestD2 = range * range
         for (e in enemies) {
             if (e.hp <= 0f) continue
-            val d = hypot(e.x - x, e.y - y)
-            if (d < bestD) {
-                bestD = d
+            val dx = e.x - x
+            val dy = e.y - y
+            val d2 = dx * dx + dy * dy
+            if (d2 < bestD2) {
+                bestD2 = d2
                 bestE = e
             }
         }
@@ -1676,7 +1758,7 @@ private class GameView(context: Context) : View(context) {
     // ---------------- Effets ----------------
 
     private fun spawnParticle(x: Float, y: Float, vx: Float, vy: Float, color: Int, size: Float, life: Float) {
-        if (particles.size > 420) return
+        if (particles.size >= 220) return
         particles.add(Particle(x, y, vx, vy, life, life, color, size))
     }
 
@@ -1692,13 +1774,15 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun addText(x: Float, y: Float, text: String, color: Int, size: Float) {
-        if (texts.size > 36) texts.removeAt(0)
+        if (texts.size >= 24) texts.removeAt(0)
         texts.add(FloatText(x, y, text, 0.85f, color, size))
     }
 
     private fun rainbowColor(): Int {
-        val hue = (anim * 140f) % 360f
-        return Color.HSVToColor(floatArrayOf(hue, 0.85f, 1f))
+        hsv[0] = (anim * 140f) % 360f
+        hsv[1] = 0.85f
+        hsv[2] = 1f
+        return Color.HSVToColor(hsv)
     }
 
     private fun enemyColor(type: Int): Int = when (type) {
@@ -1841,7 +1925,7 @@ private class GameView(context: Context) : View(context) {
         canvas.drawRect(0f, 0f, w, h, paint)
         paint.shader = null
         // Étoiles déterministes qui dérivent lentement.
-        for (i in 0 until 70) {
+        for (i in 0 until 36) {
             val sx = ((i * 173.3f) % 400f) / 400f * w
             val sy = ((i * 271.7f + anim * (4f + i % 5)) % 800f) / 800f * h
             val tw = 0.35f + 0.65f * abs(sin(anim * 1.6f + i * 1.7f))
@@ -1854,7 +1938,8 @@ private class GameView(context: Context) : View(context) {
             val cy = h * (0.22f + (i % 2) * 0.42f)
             val r = (88f + i * 26f) * u
             paint.color = Color.argb(20, 120, 90, 255)
-            val path = Path()
+            val path = tmpPath
+            path.reset()
             for (k in 0..2) {
                 val a = anim * 0.12f * (if (i % 2 == 0) 1f else -1f) + k * 2.094f + i
                 val vx = cx + cos(a) * r
@@ -1919,8 +2004,9 @@ private class GameView(context: Context) : View(context) {
     private fun drawMenu(canvas: Canvas) {
         val cx = w / 2f
         // Cartes flottantes décoratives.
-        val deco = listOf(1, 0, 2, 9, 4)
-        for ((i, id) in deco.withIndex()) {
+        val deco = DECO_CARDS
+        for (i in deco.indices) {
+            val id = deco[i]
             val d = CARDS[id]
             val fx = w * (0.14f + i * 0.18f)
             val fy = h * 0.30f + sin(anim * 1.4f + i * 1.3f) * 12f * u
@@ -1945,11 +2031,7 @@ private class GameView(context: Context) : View(context) {
         paint.typeface = Typeface.DEFAULT_BOLD
         paint.textSize = 64f * u
         paint.letterSpacing = 0.10f
-        paint.shader = LinearGradient(
-            cx - 150f * u, 0f, cx + 150f * u, 0f,
-            intArrayOf(0xFF22E6C8.toInt(), 0xFF54D8FF.toInt(), 0xFFFF3E9A.toInt(), 0xFFFFD23E.toInt()),
-            null, Shader.TileMode.CLAMP
-        )
+        paint.shader = titleShader
         canvas.drawText("PRISMA", cx, h * 0.255f, paint)
         paint.shader = null
         paint.letterSpacing = 0f
@@ -1978,7 +2060,7 @@ private class GameView(context: Context) : View(context) {
             "sound", if (soundOn) "♪  SON : OUI" else "♪  SON : NON", 0xFF1B123F.toInt(), 0xFFCFC4FF.toInt(), 16f
         )
         text(canvas, "Une partie dure 2 minutes. La suivante aussi.", cx, h - 56f * u, 14f * u, 0xFF9B8FD6.toInt(), false)
-        text(canvas, "v1.4  •  ♪ petite musique entêtante", cx, h - 30f * u, 13f * u, 0xFF7DF2FF.toInt(), true)
+        text(canvas, "v1.5  •  performance et stabilité", cx, h - 30f * u, 13f * u, 0xFF7DF2FF.toInt(), true)
         drawFx(canvas)
     }
 
@@ -2149,7 +2231,8 @@ private class GameView(context: Context) : View(context) {
             val s = (6f + sin(anim * 6f + g.x * 0.05f) * 1.4f) * u
             paint.style = Paint.Style.FILL
             paint.color = if (g.value >= 5) 0xFFFFD23E.toInt() else if (g.value >= 3) 0xFFFF3E9A.toInt() else 0xFF54D8FF.toInt()
-            val path = Path()
+            val path = tmpPath
+            path.reset()
             path.moveTo(g.x, g.y - s)
             path.lineTo(g.x + s * 0.72f, g.y)
             path.lineTo(g.x, g.y + s)
@@ -2278,16 +2361,19 @@ private class GameView(context: Context) : View(context) {
         val cy = y + bob
         paint.style = Paint.Style.FILL
         paint.color = Color.argb(90, 0, 0, 0)
-        canvas.drawOval(RectF(x - r * 0.9f, y + r * 0.78f, x + r * 0.9f, y + r * 1.12f), paint)
+        tmpRect.set(x - r * 0.9f, y + r * 0.78f, x + r * 0.9f, y + r * 1.12f)
+        canvas.drawOval(tmpRect, paint)
         // Oreilles
         paint.color = 0xFF17BFA8.toInt()
-        val earL = Path()
+        val earL = tmpPath
+        earL.reset()
         earL.moveTo(x - r * 0.78f, cy - r * 0.52f)
         earL.lineTo(x - r * 1.02f, cy - r * 1.28f)
         earL.lineTo(x - r * 0.28f, cy - r * 0.86f)
         earL.close()
         canvas.drawPath(earL, paint)
-        val earR = Path()
+        val earR = tmpPath
+        earR.reset()
         earR.moveTo(x + r * 0.78f, cy - r * 0.52f)
         earR.lineTo(x + r * 1.02f, cy - r * 1.28f)
         earR.lineTo(x + r * 0.28f, cy - r * 0.86f)
@@ -2296,16 +2382,14 @@ private class GameView(context: Context) : View(context) {
         paint.color = 0xFFFF9AC4.toInt()
         canvas.drawCircle(x - r * 0.72f, cy - r * 0.92f, r * 0.16f, paint)
         canvas.drawCircle(x + r * 0.72f, cy - r * 0.92f, r * 0.16f, paint)
-        // Corps
-        paint.shader = LinearGradient(
-            x, cy - r, x, cy + r,
-            intArrayOf(0xFF8FF7E4.toInt(), 0xFF22E6C8.toInt(), 0xFF0FA8C9.toInt()),
-            null, Shader.TileMode.CLAMP
-        )
+        // Corps (aplats : un degrade recree a chaque image coutait cher)
+        paint.color = 0xFF22E6C8.toInt()
         canvas.drawCircle(x, cy, r, paint)
-        paint.shader = null
+        paint.color = Color.argb(90, 143, 247, 228)
+        canvas.drawCircle(x - r * 0.28f, cy - r * 0.34f, r * 0.62f, paint)
         paint.color = Color.argb(225, 255, 255, 255)
-        canvas.drawOval(RectF(x - r * 0.52f, cy + r * 0.12f, x + r * 0.52f, cy + r * 0.92f), paint)
+        tmpRect.set(x - r * 0.52f, cy + r * 0.12f, x + r * 0.52f, cy + r * 0.92f)
+        canvas.drawOval(tmpRect, paint)
         // Écharpe
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = r * 0.30f
@@ -2332,15 +2416,14 @@ private class GameView(context: Context) : View(context) {
         paint.strokeWidth = r * 0.09f
         paint.strokeCap = Paint.Cap.ROUND
         paint.color = 0xFF14213D.toInt()
-        canvas.drawArc(
-            RectF(x - r * 0.20f + ex, cy - r * 0.02f + ey, x + r * 0.20f + ex, cy + r * 0.30f + ey),
-            15f, 150f, false, paint
-        )
+        tmpRect.set(x - r * 0.20f + ex, cy - r * 0.02f + ey, x + r * 0.20f + ex, cy + r * 0.30f + ey)
+        canvas.drawArc(tmpRect, 15f, 150f, false, paint)
         paint.strokeCap = Paint.Cap.BUTT
         paint.style = Paint.Style.FILL
         // Gemme du front
         paint.color = 0xFFFFD23E.toInt()
-        val gem = Path()
+        val gem = tmpPath
+        gem.reset()
         gem.moveTo(x, cy - r * 0.98f)
         gem.lineTo(x + r * 0.17f, cy - r * 0.72f)
         gem.lineTo(x, cy - r * 0.50f)
@@ -2353,9 +2436,8 @@ private class GameView(context: Context) : View(context) {
         val squash = 1f + sin(e.wob) * 0.07f
         paint.style = Paint.Style.FILL
         paint.color = Color.argb(85, 0, 0, 0)
-        canvas.drawOval(
-            RectF(e.x - e.r * 0.9f, e.y + e.r * 0.72f, e.x + e.r * 0.9f, e.y + e.r * 1.05f), paint
-        )
+        tmpRect.set(e.x - e.r * 0.9f, e.y + e.r * 0.72f, e.x + e.r * 0.9f, e.y + e.r * 1.05f)
+        canvas.drawOval(tmpRect, paint)
         val base = when {
             e.flash > 0f -> Color.WHITE
             e.slowT > 0f -> 0xFF9FE8FF.toInt()
@@ -2369,7 +2451,8 @@ private class GameView(context: Context) : View(context) {
             1 -> { // Flèche rapide
                 val a = atan2(py - e.y, px - e.x)
                 canvas.rotate(Math.toDegrees(a.toDouble()).toFloat())
-                val p = Path()
+                val p = tmpPath
+                p.reset()
                 p.moveTo(e.r * 1.25f, 0f)
                 p.lineTo(-e.r * 0.95f, -e.r * 0.85f)
                 p.lineTo(-e.r * 0.45f, 0f)
@@ -2378,7 +2461,8 @@ private class GameView(context: Context) : View(context) {
                 canvas.drawPath(p, paint)
             }
             2, 5 -> { // Hexagone massif / boss couronné
-                val p = Path()
+                val p = tmpPath
+                p.reset()
                 for (k in 0..5) {
                     val a = anim * 0.5f + k * 1.047f
                     val vx = cos(a) * e.r
@@ -2389,7 +2473,8 @@ private class GameView(context: Context) : View(context) {
                 canvas.drawPath(p, paint)
                 if (e.boss) {
                     paint.color = 0xFFFFD23E.toInt()
-                    val crown = Path()
+                    val crown = tmpPath
+                    crown.reset()
                     crown.moveTo(-e.r * 0.55f, -e.r * 0.82f)
                     crown.lineTo(-e.r * 0.55f, -e.r * 1.28f)
                     crown.lineTo(-e.r * 0.18f, -e.r * 0.98f)
@@ -2420,8 +2505,9 @@ private class GameView(context: Context) : View(context) {
         }
         canvas.restore()
         // Yeux méchants
-        val lookX = (px - e.x) / max(1f, hypot(px - e.x, py - e.y)) * e.r * 0.14f
-        val lookY = (py - e.y) / max(1f, hypot(px - e.x, py - e.y)) * e.r * 0.10f
+        val lookD = max(1f, hypot(px - e.x, py - e.y))
+        val lookX = (px - e.x) / lookD * e.r * 0.14f
+        val lookY = (py - e.y) / lookD * e.r * 0.10f
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
         canvas.drawCircle(e.x - e.r * 0.34f, e.y - e.r * 0.16f, e.r * 0.24f, paint)
@@ -2444,12 +2530,11 @@ private class GameView(context: Context) : View(context) {
             val bx = e.x - bw / 2f
             val by = e.y - e.r - 13f * u
             paint.color = Color.argb(150, 0, 0, 0)
-            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + 6f * u), 3f * u, 3f * u, paint)
+            tmpRect.set(bx, by, bx + bw, by + 6f * u)
+            canvas.drawRoundRect(tmpRect, 3f * u, 3f * u, paint)
             paint.color = 0xFF4EE88A.toInt()
-            canvas.drawRoundRect(
-                RectF(bx, by, bx + bw * (e.hp / e.maxHp).coerceIn(0f, 1f), by + 6f * u),
-                3f * u, 3f * u, paint
-            )
+            tmpRect.set(bx, by, bx + bw * (e.hp / e.maxHp).coerceIn(0f, 1f), by + 6f * u)
+            canvas.drawRoundRect(tmpRect, 3f * u, 3f * u, paint)
         }
     }
 
@@ -2508,7 +2593,7 @@ private class GameView(context: Context) : View(context) {
             val size = (24f + min(16, combo / 3)) * u
             text(canvas, "x$combo", w / 2f, 104f * u, size, col)
             text(
-                canvas, if (fever()) "🔥 FIÈVRE ! 🔥" else "COMBO  •  score x${String.format("%.1f", multiplier())}",
+                canvas, if (fever()) "🔥 FIÈVRE ! 🔥" else "COMBO  •  score x${(multiplier() * 10f).toInt() / 10}.${(multiplier() * 10f).toInt() % 10}",
                 w / 2f, 128f * u, 14f * u, col
             )
             paint.color = Color.argb(120, 255, 255, 255)
@@ -2619,23 +2704,34 @@ private class GameView(context: Context) : View(context) {
                 canvas, d.name, r.centerX(), r.top + 60f * u, nameSize * u,
                 if (affordable) Color.WHITE else 0xFF9B8FD6.toInt()
             )
-            val words = d.desc.split(" ")
-            var line = ""
-            var ly = r.top + 82f * u
-            for (word in words) {
-                val testLine = if (line.isEmpty()) word else "$line $word"
+            if (cardDescWidth != r.width()) {
+                cardDescWidth = r.width()
+                for (i in cardDescCache.indices) cardDescCache[i] = null
+            }
+            var lines = cardDescCache[id]
+            if (lines == null) {
+                val built = mutableListOf<String>()
+                var line = ""
                 paint.textSize = 12.5f * u
                 paint.typeface = Typeface.DEFAULT
-                if (paint.measureText(testLine) > r.width() - 16f * u && line.isNotEmpty()) {
-                    text(canvas, line, r.centerX(), ly, 12.5f * u, 0xFFCFC4FF.toInt(), false)
-                    ly += 16f * u
-                    line = word
-                } else {
-                    line = testLine
+                for (word in d.desc.split(" ")) {
+                    val testLine = if (line.isEmpty()) word else "$line $word"
+                    if (paint.measureText(testLine) > r.width() - 16f * u && line.isNotEmpty()) {
+                        built.add(line)
+                        line = word
+                    } else {
+                        line = testLine
+                    }
                 }
+                if (line.isNotEmpty()) built.add(line)
+                lines = built
+                cardDescCache[id] = built
             }
-            if (line.isNotEmpty() && ly < r.bottom - 4f * u) {
+            var ly = r.top + 82f * u
+            for (line in lines) {
+                if (ly >= r.bottom - 4f * u) break
                 text(canvas, line, r.centerX(), ly, 12.5f * u, 0xFFCFC4FF.toInt(), false)
+                ly += 16f * u
             }
             canvas.restore()
         }
