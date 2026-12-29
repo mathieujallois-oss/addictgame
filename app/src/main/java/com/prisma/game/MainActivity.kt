@@ -142,6 +142,8 @@ private class GameView(context: Context) : View(context) {
     private val rnd = Random(System.nanoTime())
     private var tone: ToneGenerator? = null
     private var musicTrack: AudioTrack? = null
+    @Volatile private var musicRunning = false
+    private var musicThread: Thread? = null
     private var musicRate = 0f
     private var musicVolume = -1f
     private val enemyHitTracks = mutableListOf<AudioTrack>()
@@ -515,7 +517,7 @@ private class GameView(context: Context) : View(context) {
     }
 
     /** Petit arpège de départ, impossible à manquer : il confirme que
-     *  le son de la v1.3 est bien actif dès qu'on touche JOUER. */
+     *  le son de la v1.4 est bien actif dès qu'on touche JOUER. */
     private fun buildJingleSamples(sampleRate: Int): ShortArray {
         val notes = intArrayOf(69, 72, 76, 81)
         val noteLength = (sampleRate * 0.11f).toInt()
@@ -638,17 +640,26 @@ private class GameView(context: Context) : View(context) {
         if (!soundOn) return
         try {
             val existing = musicTrack
-            if (existing != null) {
+            if (existing != null && musicRunning) {
                 if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) existing.play()
                 updateMusicMood()
                 return
             }
-            val sampleRate = 22050
+            // MODE_STREAM, pas MODE_STATIC : l'ancienne boucle statique de
+            // plus d'un demi-mega-octet etait refusee silencieusement par
+            // certains telephones, d'ou une musique totalement inaudible.
+            // Ici un fil dedie alimente la piste en continu, comme un
+            // lecteur de musique ordinaire.
+            val sampleRate = 44100
             val samples = buildMusicLoop(sampleRate)
+            val minBuffer = AudioTrack.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
@@ -659,38 +670,54 @@ private class GameView(context: Context) : View(context) {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(samples.size * 2)
-                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(max(minBuffer * 2, 16384))
+                .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             if (track.state != AudioTrack.STATE_INITIALIZED) {
                 track.release()
                 return
             }
-            val written = track.write(samples, 0, samples.size)
-            if (written < samples.size) {
-                track.release()
-                return
-            }
-            track.setLoopPoints(0, samples.size, -1)
             musicTrack = track
             musicRate = 0f
             musicVolume = -1f
+            musicRunning = true
             updateMusicMood()
             track.play()
+            musicThread = Thread {
+                var pos = 0
+                while (musicRunning && musicTrack === track) {
+                    val chunk = min(2048, samples.size - pos)
+                    val written = try {
+                        track.write(samples, pos, chunk)
+                    } catch (e: Exception) {
+                        -1
+                    }
+                    if (written <= 0) break
+                    pos += written
+                    if (pos >= samples.size) pos = 0
+                }
+            }.apply {
+                isDaemon = true
+                name = "prisma-music"
+                start()
+            }
         } catch (e: Exception) {
+            musicRunning = false
             musicTrack = null
         }
     }
 
     private fun stopMusic() {
+        musicRunning = false
         try {
             musicTrack?.pause()
             musicTrack?.flush()
             musicTrack?.release()
         } catch (e: Exception) {
-            // Rien à faire si le périphérique audio a déjà disparu.
+            // Rien a faire si le peripherique audio a deja disparu.
         }
         musicTrack = null
+        musicThread = null
         musicRate = 0f
         musicVolume = -1f
     }
@@ -712,7 +739,7 @@ private class GameView(context: Context) : View(context) {
         }
         try {
             if (abs(targetRate - musicRate) > 0.001f) {
-                track.setPlaybackRate((22050f * targetRate).toInt())
+                track.setPlaybackRate((44100f * targetRate).toInt())
                 musicRate = targetRate
             }
             if (abs(targetVolume - musicVolume) > 0.001f) {
@@ -725,33 +752,29 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun buildMusicLoop(sampleRate: Int): ShortArray {
-        val bpm = 152f
-        val steps = 64 // 8 mesures, 8 croches par mesure.
+        // Petite boucle de 4 mesures, melodie originale tres lisible :
+        // un crochet descendant/ascendant repete avec une reponse, dans
+        // l'esprit des themes de puzzle retro entetants, sans reprendre
+        // la melodie de Tetris. La voix principale domine nettement le
+        // mix pour rester identifiable sur le haut-parleur du telephone.
+        val bpm = 144f
+        val steps = 32 // 4 mesures, 8 croches par mesure.
         val samplesPerStep = (sampleRate * 60f / bpm / 2f).toInt()
         val total = samplesPerStep * steps
         val mix = FloatArray(total)
 
-        // Mélodie originale, pensée comme un refrain de jeu de puzzle :
-        // question, réponse, relance plus haut, résolution sur la tonique.
-        val lead = intArrayOf(
-            69, -1, 72, 76, 74, 72, 69, 67,
-            69, -1, 65, 69, 72, 69, 67, 64,
-            67, 72, 76, 74, 71, 72, 74, 76,
-            74, 71, 67, 71, 69, -1, 64, 67,
-            69, 72, 76, 81, 79, 76, 74, 72,
-            74, 72, 69, 65, 69, 72, 77, 76,
-            77, 76, 74, 69, 74, 77, 81, 79,
-            80, 76, 71, 74, 72, 71, 69, -1
+        // Notes MIDI et durees en croches, total 32.
+        val melody = arrayOf(
+            intArrayOf(76, 2), intArrayOf(74, 1), intArrayOf(72, 1),
+            intArrayOf(69, 2), intArrayOf(72, 2),
+            intArrayOf(74, 2), intArrayOf(71, 1), intArrayOf(72, 1),
+            intArrayOf(74, 2), intArrayOf(76, 2),
+            intArrayOf(79, 2), intArrayOf(76, 1), intArrayOf(74, 1),
+            intArrayOf(72, 2), intArrayOf(74, 2),
+            intArrayOf(71, 2), intArrayOf(72, 1), intArrayOf(74, 1),
+            intArrayOf(69, 4)
         )
-        val roots = intArrayOf(45, 41, 48, 43, 45, 41, 50, 40)
-        val chords = arrayOf(
-            intArrayOf(57, 60, 64), intArrayOf(53, 57, 60),
-            intArrayOf(55, 60, 64), intArrayOf(55, 59, 62),
-            intArrayOf(57, 60, 64), intArrayOf(53, 57, 60),
-            intArrayOf(50, 53, 57), intArrayOf(52, 56, 59)
-        )
-        val bassPattern = intArrayOf(0, -1, 12, -1, 7, -1, 12, 7)
-        val arpPattern = intArrayOf(0, 1, 2, 1, 0, 2, 1, 2)
+        val roots = intArrayOf(45, 43, 48, 40) // La, Sol, Do, Mi
         val noise = Random(0x50524953)
 
         fun freq(midi: Int): Double = 440.0 * 2.0.pow((midi - 69) / 12.0)
@@ -762,16 +785,13 @@ private class GameView(context: Context) : View(context) {
                 val pos = start + i
                 if (pos !in mix.indices) continue
                 val t = i.toDouble() / sampleRate
-                val attack = min(1f, i / (sampleRate * 0.006f))
-                val release = min(1f, (length - i) / (sampleRate * 0.035f))
-                val env = attack * release * (0.72f + 0.28f * (1f - i.toFloat() / length))
+                val attack = min(1f, i / (sampleRate * 0.004f))
+                val release = min(1f, (length - i) / (sampleRate * 0.025f))
+                val env = attack * release
                 val phase = (t * f) % 1.0
                 val wave: Double = if (square) {
-                    // Carrée adoucie par sa fondamentale : timbre console,
-                    // sans agressivité dans les aigus.
-                    (if (phase < 0.5) 0.72 else -0.72) + sin(2.0 * PI * f * t) * 0.28
+                    if (phase < 0.5) 0.85 else -0.85
                 } else {
-                    // Triangle approché pour la basse.
                     1.0 - 4.0 * abs(phase - 0.5)
                 }
                 mix[pos] += (wave * volume * env).toFloat()
@@ -779,14 +799,14 @@ private class GameView(context: Context) : View(context) {
         }
 
         fun addDrum(start: Int, kick: Boolean, volume: Float) {
-            val length = (sampleRate * if (kick) 0.13f else 0.075f).toInt()
+            val length = (sampleRate * if (kick) 0.11f else 0.06f).toInt()
             for (i in 0 until length) {
                 val pos = start + i
                 if (pos !in mix.indices) continue
                 val t = i.toDouble() / sampleRate
                 val env = (1f - i.toFloat() / length).pow(2)
                 val wave: Double = if (kick) {
-                    val f = 118.0 - 62.0 * (i.toDouble() / length)
+                    val f = 120.0 - 60.0 * (i.toDouble() / length)
                     sin(2.0 * PI * f * t)
                 } else {
                     noise.nextFloat().toDouble() * 2.0 - 1.0
@@ -795,65 +815,32 @@ private class GameView(context: Context) : View(context) {
             }
         }
 
-        for (step in 0 until steps) {
-            val bar = step / 8
-            val beat = step % 8
+        var step = 0
+        for ((note, len) in melody) {
             val start = step * samplesPerStep
+            val length = (samplesPerStep * len * 0.94f).toInt()
+            addTone(start, length, note, 0.72f, true)
+            addTone(start, length, note - 12, 0.16f, false)
+            step += len
+        }
 
-            val note = lead[step]
-            if (note > 0) {
-                // Légère longueur variable : les notes sur les temps respirent,
-                // les réponses restent sèches et mémorisables.
-                val gate = if (beat == 0 || beat == 4) 0.92f else 0.78f
-                addTone(start, (samplesPerStep * gate).toInt(), note, 0.46f, true)
-                // Écho rythmique discret, rebouclé proprement dans la boucle.
-                val echoStart = (start + samplesPerStep * 3) % total
-                val echoLength = (samplesPerStep * 0.55f).toInt()
-                for (i in 0 until echoLength) {
-                    val source = start + i
-                    if (source >= total) break
-                    // On ne réinjecte que la voix principale déjà écrite à cet
-                    // endroit avant l'ajout des autres couches de ce pas.
-                    mix[(echoStart + i) % total] += mix[source] * 0.16f
-                }
-            }
-
-            val bassOffset = bassPattern[beat]
-            if (bassOffset >= 0) {
-                addTone(start, (samplesPerStep * 0.88f).toInt(), roots[bar] + bassOffset, 0.46f, false)
-                // Harmonique d'octave : la basse reste audible sur le haut-parleur du téléphone.
-                addTone(start, (samplesPerStep * 0.70f).toInt(), roots[bar] + bassOffset + 12, 0.15f, true)
-            }
-
-            // Deux arpèges par croche, très bas dans le mix.
-            for (half in 0..1) {
-                val arpIndex = arpPattern[(beat * 2 + half) % arpPattern.size]
-                val arpNote = chords[bar][arpIndex] + 12
-                addTone(
-                    start + half * samplesPerStep / 2,
-                    (samplesPerStep * 0.42f).toInt(),
-                    arpNote,
-                    0.13f,
-                    true
-                )
-            }
-
-            if (beat == 0 || beat == 4 || ((bar == 3 || bar == 7) && beat == 7)) {
-                addDrum(start, true, 0.58f)
-            }
-            if (beat == 2 || beat == 6) addDrum(start, false, 0.30f)
-            if (beat % 2 == 1) addDrum(start, false, 0.10f)
+        for (s2 in 0 until steps) {
+            val bar = s2 / 8
+            val beat = s2 % 8
+            val start = s2 * samplesPerStep
+            val bassNote = roots[bar] + if (beat % 2 == 0) 0 else 7
+            addTone(start, (samplesPerStep * 0.82f).toInt(), bassNote, 0.30f, false)
+            addTone(start, (samplesPerStep * 0.60f).toInt(), bassNote + 12, 0.08f, true)
+            if (beat == 0 || beat == 4) addDrum(start, true, 0.34f)
+            if (beat == 2 || beat == 6) addDrum(start, false, 0.16f)
+            if (beat % 2 == 1) addDrum(start, false, 0.045f)
         }
 
         var peak = 0.001f
         for (v in mix) peak = max(peak, abs(v))
-        val gain = min(1f, 0.92f / peak)
+        val gain = 0.96f / peak
         return ShortArray(total) { i ->
-            // Saturation douce : on remonte le niveau moyen, pas seulement
-            // les crêtes, pour que la boucle s'entende vraiment.
-            val v = mix[i] * gain * 1.55f
-            val saturated = v * 1.18f / (1f + abs(v) * 0.55f)
-            saturated.coerceIn(-1f, 1f).times(32767f).toInt().toShort()
+            (mix[i] * gain).coerceIn(-1f, 1f).times(32767f).toInt().toShort()
         }
     }
 
@@ -1991,7 +1978,7 @@ private class GameView(context: Context) : View(context) {
             "sound", if (soundOn) "♪  SON : OUI" else "♪  SON : NON", 0xFF1B123F.toInt(), 0xFFCFC4FF.toInt(), 16f
         )
         text(canvas, "Une partie dure 2 minutes. La suivante aussi.", cx, h - 56f * u, 14f * u, 0xFF9B8FD6.toInt(), false)
-        text(canvas, "v1.3  •  ♪ musique + impacts renforcés", cx, h - 30f * u, 13f * u, 0xFF7DF2FF.toInt(), true)
+        text(canvas, "v1.4  •  ♪ petite musique entêtante", cx, h - 30f * u, 13f * u, 0xFF7DF2FF.toInt(), true)
         drawFx(canvas)
     }
 

@@ -15,6 +15,6 @@ Jeu d'action roguelite à cartes vivantes pour Android, en Kotlin, sans dépenda
 
 ## Build
 
-GitHub Actions compile l'APK debug à chaque push sur `main` et le publie dans les artifacts (`Prisma-v1.3-APK`). Signature stable dès la v1.0 pour installer les mises à jour par-dessus.
+GitHub Actions compile l'APK debug à chaque push sur `main` et le publie dans les artifacts (`Prisma-v1.4-APK`). Signature stable dès la v1.0 pour installer les mises à jour par-dessus.
 
-Version 1.3 (`versionCode` 5), package `com.prisma.game`.
+Version 1.4 (`versionCode` 6), package `com.prisma.game`.
