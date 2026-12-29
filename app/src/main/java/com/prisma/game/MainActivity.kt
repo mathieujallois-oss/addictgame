@@ -143,6 +143,14 @@ private class GameView(context: Context) : View(context) {
     private var musicTrack: AudioTrack? = null
     private var musicRate = 0f
     private var musicVolume = -1f
+    private val enemyHitTracks = mutableListOf<AudioTrack>()
+    private val critHitTracks = mutableListOf<AudioTrack>()
+    private val playerHurtTracks = mutableListOf<AudioTrack>()
+    private var enemyHitTrackIndex = 0
+    private var critHitTrackIndex = 0
+    private var playerHurtTrackIndex = 0
+    private var lastEnemyHitSoundNs = 0L
+    private var lastPlayerHurtSoundNs = 0L
 
     private var screen = Screen.MENU
     private var w = 0f
@@ -269,6 +277,7 @@ private class GameView(context: Context) : View(context) {
         } catch (e: Exception) {
             // La musique ne doit jamais bloquer la mise en pause.
         }
+        stopSfxPlayback()
     }
 
     fun resumeAudio() {
@@ -282,6 +291,7 @@ private class GameView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         stopMusic()
+        releaseSfx()
         super.onDetachedFromWindow()
         tone?.release()
         tone = null
@@ -345,6 +355,8 @@ private class GameView(context: Context) : View(context) {
         bannerT = 0f
         shake = 0f
         hitstop = 0f
+        lastEnemyHitSoundNs = 0L
+        lastPlayerHurtSoundNs = 0L
         hintT = 9f
         px = w / 2f
         py = (arenaTop() + arenaBottom()) / 2f
@@ -396,6 +408,187 @@ private class GameView(context: Context) : View(context) {
         } catch (e: Exception) {
             // Le son ne doit jamais casser la partie.
         }
+    }
+
+    /**
+     * Impacts synthétisés, volontairement très différents :
+     * ennemi touché = petit « tic » clair et descendant ;
+     * joueur touché = choc grave, rugueux et plus long.
+     * Plusieurs pistes statiques tournent en réserve pour que les impacts
+     * rapprochés puissent se chevaucher sans se couper.
+     */
+    private fun ensureSfx() {
+        if (enemyHitTracks.isNotEmpty() && critHitTracks.isNotEmpty() &&
+            playerHurtTracks.isNotEmpty()
+        ) return
+        releaseSfx()
+        try {
+            val sampleRate = 22050
+            val enemySamples = buildEnemyHitSamples(sampleRate, false)
+            val critSamples = buildEnemyHitSamples(sampleRate, true)
+            val playerSamples = buildPlayerHurtSamples(sampleRate)
+            repeat(6) {
+                createStaticTrack(enemySamples, sampleRate)?.let { enemyHitTracks.add(it) }
+            }
+            repeat(3) {
+                createStaticTrack(critSamples, sampleRate)?.let { critHitTracks.add(it) }
+            }
+            repeat(2) {
+                createStaticTrack(playerSamples, sampleRate)?.let { playerHurtTracks.add(it) }
+            }
+        } catch (e: Exception) {
+            releaseSfx()
+        }
+    }
+
+    private fun createStaticTrack(samples: ShortArray, sampleRate: Int): AudioTrack? {
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(samples.size * 2)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            track.release()
+            return null
+        }
+        track.write(samples, 0, samples.size)
+        return track
+    }
+
+    private fun buildEnemyHitSamples(sampleRate: Int, crit: Boolean): ShortArray {
+        val duration = if (crit) 0.095f else 0.068f
+        val total = (sampleRate * duration).toInt()
+        val startFreq = if (crit) 1460.0 else 920.0
+        val endFreq = if (crit) 760.0 else 480.0
+        val noise = Random(if (crit) 0x43524954 else 0x48495421)
+        var phase = 0.0
+        return ShortArray(total) { i ->
+            val progress = i.toFloat() / max(1, total - 1)
+            val freq = startFreq + (endFreq - startFreq) * progress
+            phase += 2.0 * PI * freq / sampleRate
+            val attack = min(1f, i / (sampleRate * 0.003f))
+            val envelope = attack * (1f - progress).pow(1.65f)
+            val body = sin(phase) + 0.34 * sin(phase * 2.0)
+            val snap = (noise.nextFloat() * 2f - 1f) * 0.20f * (1f - progress)
+            val value = ((body * 0.52 + snap) * envelope).coerceIn(-1.0, 1.0)
+            (value * 32767.0).toInt().toShort()
+        }
+    }
+
+    private fun buildPlayerHurtSamples(sampleRate: Int): ShortArray {
+        val total = (sampleRate * 0.24f).toInt()
+        val noise = Random(0x4F554348)
+        var phase = 0.0
+        return ShortArray(total) { i ->
+            val progress = i.toFloat() / max(1, total - 1)
+            val freq = 205.0 + (72.0 - 205.0) * progress
+            phase += 2.0 * PI * freq / sampleRate
+            val attack = min(1f, i / (sampleRate * 0.005f))
+            // Deux impulsions graves : on comprend immédiatement que c'est
+            // le joueur, et non un ennemi, qui vient d'encaisser.
+            val pulse = if (progress in 0.40f..0.50f) 0.42f else 1f
+            val envelope = attack * pulse * (1f - progress).pow(0.62f)
+            val square = if (sin(phase) >= 0.0) 0.46 else -0.46
+            val body = square + sin(phase) * 0.38 + sin(phase * 0.5) * 0.30
+            val grit = (noise.nextFloat() * 2f - 1f) * 0.18f * (1f - progress * 0.55f)
+            val value = ((body + grit) * 0.72 * envelope).coerceIn(-1.0, 1.0)
+            (value * 32767.0).toInt().toShort()
+        }
+    }
+
+    private fun playEnemyHitSound(amount: Float, crit: Boolean, killed: Boolean) {
+        if (!soundOn || amount <= 0f) return
+        val now = System.nanoTime()
+        val minIntervalNs = if (crit) 42_000_000L else 56_000_000L
+        if (now - lastEnemyHitSoundNs < minIntervalNs) return
+        lastEnemyHitSoundNs = now
+        ensureSfx()
+        val pool = if (crit) critHitTracks else enemyHitTracks
+        if (pool.isEmpty()) return
+        val index = if (crit) {
+            val current = critHitTrackIndex
+            critHitTrackIndex = (critHitTrackIndex + 1) % pool.size
+            current
+        } else {
+            val current = enemyHitTrackIndex
+            enemyHitTrackIndex = (enemyHitTrackIndex + 1) % pool.size
+            current
+        }
+        val strength = min(1f, amount / max(1f, dmg * 3f))
+        val volume = when {
+            crit -> 0.96f
+            killed -> 0.92f
+            else -> 0.52f + strength * 0.34f
+        }
+        playStaticTrack(pool[index], volume)
+    }
+
+    private fun playPlayerHurtSound(amount: Float) {
+        if (!soundOn || amount <= 0f) return
+        val now = System.nanoTime()
+        if (now - lastPlayerHurtSoundNs < 180_000_000L) return
+        lastPlayerHurtSoundNs = now
+        ensureSfx()
+        if (playerHurtTracks.isEmpty()) return
+        val track = playerHurtTracks[playerHurtTrackIndex]
+        playerHurtTrackIndex = (playerHurtTrackIndex + 1) % playerHurtTracks.size
+        val volume = 0.78f + min(1f, amount / 24f) * 0.22f
+        playStaticTrack(track, volume)
+    }
+
+    private fun playStaticTrack(track: AudioTrack, volume: Float) {
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+            track.setPlaybackHeadPosition(0)
+            track.setVolume(volume.coerceIn(0f, 1f))
+            track.play()
+        } catch (e: Exception) {
+            // Un impact sonore ne doit jamais interrompre la partie.
+        }
+    }
+
+    private fun stopSfxPlayback() {
+        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks)
+        for (pool in pools) {
+            for (track in pool) {
+                try {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+                    track.setPlaybackHeadPosition(0)
+                } catch (e: Exception) {
+                    // Piste déjà libérée ou périphérique audio indisponible.
+                }
+            }
+        }
+    }
+
+    private fun releaseSfx() {
+        stopSfxPlayback()
+        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks)
+        for (pool in pools) {
+            for (track in pool) {
+                try {
+                    track.release()
+                } catch (e: Exception) {
+                    // Libération déjà effectuée.
+                }
+            }
+            pool.clear()
+        }
+        enemyHitTrackIndex = 0
+        critHitTrackIndex = 0
+        playerHurtTrackIndex = 0
     }
 
     /**
@@ -531,7 +724,7 @@ private class GameView(context: Context) : View(context) {
                 val release = min(1f, (length - i) / (sampleRate * 0.035f))
                 val env = attack * release * (0.72f + 0.28f * (1f - i.toFloat() / length))
                 val phase = (t * f) % 1.0
-                val wave = if (square) {
+                val wave: Double = if (square) {
                     // Carrée adoucie par sa fondamentale : timbre console,
                     // sans agressivité dans les aigus.
                     (if (phase < 0.5) 0.72 else -0.72) + sin(2.0 * PI * f * t) * 0.28
@@ -550,11 +743,11 @@ private class GameView(context: Context) : View(context) {
                 if (pos !in mix.indices) continue
                 val t = i.toDouble() / sampleRate
                 val env = (1f - i.toFloat() / length).pow(2)
-                val wave = if (kick) {
+                val wave: Double = if (kick) {
                     val f = 118.0 - 62.0 * (i.toDouble() / length)
                     sin(2.0 * PI * f * t)
                 } else {
-                    noise.nextFloat() * 2f - 1f
+                    noise.nextFloat().toDouble() * 2.0 - 1.0
                 }
                 mix[pos] += (wave * volume * env).toFloat()
             }
@@ -1017,7 +1210,7 @@ private class GameView(context: Context) : View(context) {
         burst(px, py, 0xFFFF4E5E.toInt(), 16, 190f * u)
         addText(px, py - 36f * u, "-${amount.toInt()}", 0xFFFF6B7A.toInt(), 19f * u)
         buzz(55)
-        playTone(ToneGenerator.TONE_CDMA_SOFT_ERROR_LITE, 110)
+        playPlayerHurtSound(amount)
     }
 
     private fun updateBullets(dt: Float) {
@@ -1106,9 +1299,10 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun damageEnemy(e: Enemy, amount: Float, kx: Float, ky: Float, crit: Boolean) {
-        if (e.hp <= 0f) return
+        if (e.hp <= 0f || amount <= 0f) return
         e.hp -= amount
         e.flash = 0.12f
+        playEnemyHitSound(amount, crit, e.hp <= 0f)
         if (!e.boss) {
             e.vx += kx
             e.vy += ky
@@ -1592,6 +1786,7 @@ private class GameView(context: Context) : View(context) {
                     playTone(ToneGenerator.TONE_PROP_ACK, 90)
                 } else {
                     stopMusic()
+                    stopSfxPlayback()
                 }
             }
             action.startsWith("meta") -> {
