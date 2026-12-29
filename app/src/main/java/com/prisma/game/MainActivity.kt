@@ -10,7 +10,10 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +30,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -50,6 +54,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         game.autoPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        game.resumeAudio()
     }
 }
 
@@ -131,6 +140,9 @@ private class GameView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rnd = Random(System.nanoTime())
     private var tone: ToneGenerator? = null
+    private var musicTrack: AudioTrack? = null
+    private var musicRate = 0f
+    private var musicVolume = -1f
 
     private var screen = Screen.MENU
     private var w = 0f
@@ -252,9 +264,24 @@ private class GameView(context: Context) : View(context) {
     fun autoPause() {
         if (screen == Screen.PLAY) screen = Screen.PAUSE
         lastNs = 0L
+        try {
+            musicTrack?.pause()
+        } catch (e: Exception) {
+            // La musique ne doit jamais bloquer la mise en pause.
+        }
+    }
+
+    fun resumeAudio() {
+        if (soundOn) ensureMusic()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (soundOn) ensureMusic()
     }
 
     override fun onDetachedFromWindow() {
+        stopMusic()
         super.onDetachedFromWindow()
         tone?.release()
         tone = null
@@ -371,6 +398,224 @@ private class GameView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Boucle chiptune originale de PRISMA : motif en la mineur, basse en
+     * ostinato, arpèges et batterie synthétisés en mémoire. L'esprit est
+     * celui des thèmes de puzzle rétro entêtants, sans reprendre leur mélodie.
+     */
+    private fun ensureMusic() {
+        if (!soundOn) return
+        try {
+            val existing = musicTrack
+            if (existing != null) {
+                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) existing.play()
+                updateMusicMood()
+                return
+            }
+            val sampleRate = 22050
+            val samples = buildMusicLoop(sampleRate)
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(samples.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return
+            }
+            track.write(samples, 0, samples.size)
+            track.setLoopPoints(0, samples.size, -1)
+            musicTrack = track
+            musicRate = 0f
+            musicVolume = -1f
+            updateMusicMood()
+            track.play()
+        } catch (e: Exception) {
+            musicTrack = null
+        }
+    }
+
+    private fun stopMusic() {
+        try {
+            musicTrack?.pause()
+            musicTrack?.flush()
+            musicTrack?.release()
+        } catch (e: Exception) {
+            // Rien à faire si le périphérique audio a déjà disparu.
+        }
+        musicTrack = null
+        musicRate = 0f
+        musicVolume = -1f
+    }
+
+    private fun updateMusicMood() {
+        val track = musicTrack ?: return
+        val targetRate = when (screen) {
+            Screen.PLAY -> if (fever()) 1.07f else 1.0f
+            Screen.LEVELUP -> 0.96f
+            Screen.PAUSE -> 0.92f
+            Screen.OVER -> 0.90f
+            else -> 0.97f
+        }
+        val targetVolume = when (screen) {
+            Screen.PLAY -> 0.62f
+            Screen.PAUSE -> 0.24f
+            Screen.OVER -> 0.34f
+            else -> 0.46f
+        }
+        try {
+            if (abs(targetRate - musicRate) > 0.001f) {
+                track.setPlaybackRate((22050f * targetRate).toInt())
+                musicRate = targetRate
+            }
+            if (abs(targetVolume - musicVolume) > 0.001f) {
+                track.setVolume(targetVolume)
+                musicVolume = targetVolume
+            }
+        } catch (e: Exception) {
+            // Le changement d'ambiance est optionnel.
+        }
+    }
+
+    private fun buildMusicLoop(sampleRate: Int): ShortArray {
+        val bpm = 152f
+        val steps = 64 // 8 mesures, 8 croches par mesure.
+        val samplesPerStep = (sampleRate * 60f / bpm / 2f).toInt()
+        val total = samplesPerStep * steps
+        val mix = FloatArray(total)
+
+        // Mélodie originale, pensée comme un refrain de jeu de puzzle :
+        // question, réponse, relance plus haut, résolution sur la tonique.
+        val lead = intArrayOf(
+            69, -1, 72, 76, 74, 72, 69, 67,
+            69, -1, 65, 69, 72, 69, 67, 64,
+            67, 72, 76, 74, 71, 72, 74, 76,
+            74, 71, 67, 71, 69, -1, 64, 67,
+            69, 72, 76, 81, 79, 76, 74, 72,
+            74, 72, 69, 65, 69, 72, 77, 76,
+            77, 76, 74, 69, 74, 77, 81, 79,
+            80, 76, 71, 74, 72, 71, 69, -1
+        )
+        val roots = intArrayOf(45, 41, 48, 43, 45, 41, 50, 40)
+        val chords = arrayOf(
+            intArrayOf(57, 60, 64), intArrayOf(53, 57, 60),
+            intArrayOf(55, 60, 64), intArrayOf(55, 59, 62),
+            intArrayOf(57, 60, 64), intArrayOf(53, 57, 60),
+            intArrayOf(50, 53, 57), intArrayOf(52, 56, 59)
+        )
+        val bassPattern = intArrayOf(0, -1, 12, -1, 7, -1, 12, 7)
+        val arpPattern = intArrayOf(0, 1, 2, 1, 0, 2, 1, 2)
+        val noise = Random(0x50524953)
+
+        fun freq(midi: Int): Double = 440.0 * 2.0.pow((midi - 69) / 12.0)
+
+        fun addTone(start: Int, length: Int, midi: Int, volume: Float, square: Boolean) {
+            val f = freq(midi)
+            for (i in 0 until length) {
+                val pos = start + i
+                if (pos !in mix.indices) continue
+                val t = i.toDouble() / sampleRate
+                val attack = min(1f, i / (sampleRate * 0.006f))
+                val release = min(1f, (length - i) / (sampleRate * 0.035f))
+                val env = attack * release * (0.72f + 0.28f * (1f - i.toFloat() / length))
+                val phase = (t * f) % 1.0
+                val wave = if (square) {
+                    // Carrée adoucie par sa fondamentale : timbre console,
+                    // sans agressivité dans les aigus.
+                    (if (phase < 0.5) 0.72 else -0.72) + sin(2.0 * PI * f * t) * 0.28
+                } else {
+                    // Triangle approché pour la basse.
+                    1.0 - 4.0 * abs(phase - 0.5)
+                }
+                mix[pos] += (wave * volume * env).toFloat()
+            }
+        }
+
+        fun addDrum(start: Int, kick: Boolean, volume: Float) {
+            val length = (sampleRate * if (kick) 0.13f else 0.075f).toInt()
+            for (i in 0 until length) {
+                val pos = start + i
+                if (pos !in mix.indices) continue
+                val t = i.toDouble() / sampleRate
+                val env = (1f - i.toFloat() / length).pow(2)
+                val wave = if (kick) {
+                    val f = 118.0 - 62.0 * (i.toDouble() / length)
+                    sin(2.0 * PI * f * t)
+                } else {
+                    noise.nextFloat() * 2f - 1f
+                }
+                mix[pos] += (wave * volume * env).toFloat()
+            }
+        }
+
+        for (step in 0 until steps) {
+            val bar = step / 8
+            val beat = step % 8
+            val start = step * samplesPerStep
+
+            val note = lead[step]
+            if (note > 0) {
+                // Légère longueur variable : les notes sur les temps respirent,
+                // les réponses restent sèches et mémorisables.
+                val gate = if (beat == 0 || beat == 4) 0.92f else 0.78f
+                addTone(start, (samplesPerStep * gate).toInt(), note, 0.30f, true)
+                // Écho rythmique discret, rebouclé proprement dans la boucle.
+                val echoStart = (start + samplesPerStep * 3) % total
+                val echoLength = (samplesPerStep * 0.55f).toInt()
+                for (i in 0 until echoLength) {
+                    val source = start + i
+                    if (source >= total) break
+                    // On ne réinjecte que la voix principale déjà écrite à cet
+                    // endroit avant l'ajout des autres couches de ce pas.
+                    mix[(echoStart + i) % total] += mix[source] * 0.10f
+                }
+            }
+
+            val bassOffset = bassPattern[beat]
+            if (bassOffset >= 0) {
+                addTone(start, (samplesPerStep * 0.88f).toInt(), roots[bar] + bassOffset, 0.34f, false)
+            }
+
+            // Deux arpèges par croche, très bas dans le mix.
+            for (half in 0..1) {
+                val arpIndex = arpPattern[(beat * 2 + half) % arpPattern.size]
+                val arpNote = chords[bar][arpIndex] + 12
+                addTone(
+                    start + half * samplesPerStep / 2,
+                    (samplesPerStep * 0.42f).toInt(),
+                    arpNote,
+                    0.075f,
+                    true
+                )
+            }
+
+            if (beat == 0 || beat == 4 || ((bar == 3 || bar == 7) && beat == 7)) {
+                addDrum(start, true, 0.42f)
+            }
+            if (beat == 2 || beat == 6) addDrum(start, false, 0.20f)
+            if (beat % 2 == 1) addDrum(start, false, 0.055f)
+        }
+
+        var peak = 0.001f
+        for (v in mix) peak = max(peak, abs(v))
+        val gain = min(1f, 0.92f / peak)
+        return ShortArray(total) { i ->
+            (mix[i] * gain).coerceIn(-1f, 1f).times(32767f).toInt().toShort()
+        }
+    }
+
     private fun buzz(ms: Long) {
         try {
             val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
@@ -399,6 +644,7 @@ private class GameView(context: Context) : View(context) {
         } else {
             updateFx(dt)
         }
+        updateMusicMood()
         buttons.clear()
         drawBackground(canvas)
         when (screen) {
@@ -1341,7 +1587,12 @@ private class GameView(context: Context) : View(context) {
             action == "sound" -> {
                 soundOn = !soundOn
                 saveMeta()
-                if (soundOn) playTone(ToneGenerator.TONE_PROP_ACK, 90)
+                if (soundOn) {
+                    ensureMusic()
+                    playTone(ToneGenerator.TONE_PROP_ACK, 90)
+                } else {
+                    stopMusic()
+                }
             }
             action.startsWith("meta") -> {
                 val i = action.removePrefix("meta").toIntOrNull()
@@ -1420,7 +1671,17 @@ private class GameView(context: Context) : View(context) {
         paint.color = Color.argb(150, 255, 255, 255)
         canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, paint)
         paint.style = Paint.Style.FILL
-        text(canvas, label, rect.centerX(), rect.centerY() + textSize * u * 0.36f, textSize * u, labelColor, true, Paint.Align.CENTER, 0.04f)
+        // Ajustement automatique : le libellé tient toujours dans la pilule,
+        // avec une marge intérieure, quelle que soit la largeur d'écran.
+        var fittedSize = textSize * u
+        paint.typeface = Typeface.DEFAULT_BOLD
+        paint.letterSpacing = 0.04f
+        paint.textSize = fittedSize
+        val maxLabelWidth = max(10f * u, rect.width() - 28f * u)
+        val measured = paint.measureText(label)
+        if (measured > maxLabelWidth) fittedSize *= maxLabelWidth / measured
+        paint.letterSpacing = 0f
+        text(canvas, label, rect.centerX(), rect.centerY() + fittedSize * 0.36f, fittedSize, labelColor, true, Paint.Align.CENTER, 0.04f)
         buttons.add(Btn(RectF(rect), action, label))
     }
 
@@ -1468,17 +1729,17 @@ private class GameView(context: Context) : View(context) {
         } else {
             text(canvas, "◆ Éclats  $shards", cx, h * 0.478f, 16f * u, 0xFF7DF2FF.toInt())
         }
-        val bw = min(w * 0.78f, 340f * u)
+        val bw = min(w * 0.84f, 360f * u)
         val pulse = 1f + sin(anim * 3.2f) * 0.018f
         val playRect = RectF(cx - bw / 2f * pulse, h * 0.52f, cx + bw / 2f * pulse, h * 0.52f + 68f * u)
         pillButton(canvas, playRect, "play", "▶  JOUER", 0xFFFF3E9A.toInt(), Color.WHITE, 27f)
-        val half = (bw - 14f * u) / 2f
+        val half = (bw - 12f * u) / 2f
         pillButton(
             canvas, RectF(cx - bw / 2f, h * 0.52f + 84f * u, cx - bw / 2f + half, h * 0.52f + 140f * u),
             "shop", "◆ AMÉLIORER", 0xFF2A1B5E.toInt(), Color.WHITE, 17f
         )
         pillButton(
-            canvas, RectF(cx + 7f * u, h * 0.52f + 84f * u, cx + bw / 2f, h * 0.52f + 140f * u),
+            canvas, RectF(cx + 6f * u, h * 0.52f + 84f * u, cx + bw / 2f, h * 0.52f + 140f * u),
             "help", "? COMMENT JOUER", 0xFF2A1B5E.toInt(), Color.WHITE, 17f
         )
         pillButton(
