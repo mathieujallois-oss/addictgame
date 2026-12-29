@@ -40,6 +40,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         game = GameView(this)
         setContentView(game)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -146,6 +147,7 @@ private class GameView(context: Context) : View(context) {
     private val enemyHitTracks = mutableListOf<AudioTrack>()
     private val critHitTracks = mutableListOf<AudioTrack>()
     private val playerHurtTracks = mutableListOf<AudioTrack>()
+    private var jingleTrack: AudioTrack? = null
     private var enemyHitTrackIndex = 0
     private var critHitTrackIndex = 0
     private var playerHurtTrackIndex = 0
@@ -251,7 +253,7 @@ private class GameView(context: Context) : View(context) {
         soundOn = try { prefs.getBoolean("sound", true) } catch (e: Exception) { true }
         for (i in meta.indices) meta[i] = safeInt("meta$i", 0).coerceIn(0, 10)
         try {
-            tone = ToneGenerator(AudioManager.STREAM_MUSIC, 42)
+            tone = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
         } catch (e: Exception) {
             tone = null
         }
@@ -382,7 +384,10 @@ private class GameView(context: Context) : View(context) {
         }
         screen = Screen.PLAY
         showBanner("SURVIS !")
-        playTone(ToneGenerator.TONE_PROP_ACK, 90)
+        if (soundOn) {
+            ensureMusic()
+            playStartJingle()
+        }
     }
 
     private fun drawCard(slot: Int) {
@@ -419,7 +424,7 @@ private class GameView(context: Context) : View(context) {
      */
     private fun ensureSfx() {
         if (enemyHitTracks.isNotEmpty() && critHitTracks.isNotEmpty() &&
-            playerHurtTracks.isNotEmpty()
+            playerHurtTracks.isNotEmpty() && jingleTrack != null
         ) return
         releaseSfx()
         try {
@@ -436,6 +441,7 @@ private class GameView(context: Context) : View(context) {
             repeat(2) {
                 createStaticTrack(playerSamples, sampleRate)?.let { playerHurtTracks.add(it) }
             }
+            jingleTrack = createStaticTrack(buildJingleSamples(sampleRate), sampleRate)
         } catch (e: Exception) {
             releaseSfx()
         }
@@ -468,7 +474,7 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun buildEnemyHitSamples(sampleRate: Int, crit: Boolean): ShortArray {
-        val duration = if (crit) 0.095f else 0.068f
+        val duration = if (crit) 0.150f else 0.115f
         val total = (sampleRate * duration).toInt()
         val startFreq = if (crit) 1460.0 else 920.0
         val endFreq = if (crit) 760.0 else 480.0
@@ -479,16 +485,16 @@ private class GameView(context: Context) : View(context) {
             val freq = startFreq + (endFreq - startFreq) * progress
             phase += 2.0 * PI * freq / sampleRate
             val attack = min(1f, i / (sampleRate * 0.003f))
-            val envelope = attack * (1f - progress).pow(1.65f)
-            val body = sin(phase) + 0.34 * sin(phase * 2.0)
-            val snap = (noise.nextFloat() * 2f - 1f) * 0.20f * (1f - progress)
-            val value = ((body * 0.52 + snap) * envelope).coerceIn(-1.0, 1.0)
+            val envelope = attack * (1f - progress).pow(1.10f)
+            val body = sin(phase) + 0.34 * sin(phase * 2.0) + if (sin(phase) >= 0.0) 0.24 else -0.24
+            val snap = (noise.nextFloat() * 2f - 1f) * 0.30f * (1f - progress)
+            val value = ((body * 0.78 + snap) * envelope).coerceIn(-1.0, 1.0)
             (value * 32767.0).toInt().toShort()
         }
     }
 
     private fun buildPlayerHurtSamples(sampleRate: Int): ShortArray {
-        val total = (sampleRate * 0.24f).toInt()
+        val total = (sampleRate * 0.34f).toInt()
         val noise = Random(0x4F554348)
         var phase = 0.0
         return ShortArray(total) { i ->
@@ -502,16 +508,41 @@ private class GameView(context: Context) : View(context) {
             val envelope = attack * pulse * (1f - progress).pow(0.62f)
             val square = if (sin(phase) >= 0.0) 0.46 else -0.46
             val body = square + sin(phase) * 0.38 + sin(phase * 0.5) * 0.30
-            val grit = (noise.nextFloat() * 2f - 1f) * 0.18f * (1f - progress * 0.55f)
-            val value = ((body + grit) * 0.72 * envelope).coerceIn(-1.0, 1.0)
+            val grit = (noise.nextFloat() * 2f - 1f) * 0.26f * (1f - progress * 0.55f)
+            val value = ((body + grit) * 0.92 * envelope).coerceIn(-1.0, 1.0)
             (value * 32767.0).toInt().toShort()
         }
+    }
+
+    /** Petit arpège de départ, impossible à manquer : il confirme que
+     *  le son de la v1.3 est bien actif dès qu'on touche JOUER. */
+    private fun buildJingleSamples(sampleRate: Int): ShortArray {
+        val notes = intArrayOf(69, 72, 76, 81)
+        val noteLength = (sampleRate * 0.11f).toInt()
+        val total = noteLength * notes.size + (sampleRate * 0.08f).toInt()
+        return ShortArray(total) { i ->
+            val index = min(notes.lastIndex, i / noteLength)
+            val local = i - index * noteLength
+            val freq = 440.0 * 2.0.pow((notes[index] - 69) / 12.0)
+            val phase = (local.toDouble() / sampleRate * freq) % 1.0
+            val square = if (phase < 0.5) 0.62 else -0.62
+            val envelope = min(1f, local / (sampleRate * 0.005f)) *
+                (1f - local.toFloat() / (noteLength * 1.7f)).coerceIn(0f, 1f)
+            ((square + sin(2.0 * PI * freq * local / sampleRate) * 0.30) * envelope)
+                .coerceIn(-1.0, 1.0).times(32767.0).toInt().toShort()
+        }
+    }
+
+    private fun playStartJingle() {
+        if (!soundOn) return
+        ensureSfx()
+        jingleTrack?.let { playStaticTrack(it, 1f) }
     }
 
     private fun playEnemyHitSound(amount: Float, crit: Boolean, killed: Boolean) {
         if (!soundOn || amount <= 0f) return
         val now = System.nanoTime()
-        val minIntervalNs = if (crit) 42_000_000L else 56_000_000L
+        val minIntervalNs = if (crit) 28_000_000L else 34_000_000L
         if (now - lastEnemyHitSoundNs < minIntervalNs) return
         lastEnemyHitSoundNs = now
         ensureSfx()
@@ -528,9 +559,9 @@ private class GameView(context: Context) : View(context) {
         }
         val strength = min(1f, amount / max(1f, dmg * 3f))
         val volume = when {
-            crit -> 0.96f
-            killed -> 0.92f
-            else -> 0.52f + strength * 0.34f
+            crit -> 1f
+            killed -> 1f
+            else -> 0.68f + strength * 0.32f
         }
         playStaticTrack(pool[index], volume)
     }
@@ -538,13 +569,13 @@ private class GameView(context: Context) : View(context) {
     private fun playPlayerHurtSound(amount: Float) {
         if (!soundOn || amount <= 0f) return
         val now = System.nanoTime()
-        if (now - lastPlayerHurtSoundNs < 180_000_000L) return
+        if (now - lastPlayerHurtSoundNs < 140_000_000L) return
         lastPlayerHurtSoundNs = now
         ensureSfx()
         if (playerHurtTracks.isEmpty()) return
         val track = playerHurtTracks[playerHurtTrackIndex]
         playerHurtTrackIndex = (playerHurtTrackIndex + 1) % playerHurtTracks.size
-        val volume = 0.78f + min(1f, amount / 24f) * 0.22f
+        val volume = 0.92f + min(1f, amount / 24f) * 0.08f
         playStaticTrack(track, volume)
     }
 
@@ -560,7 +591,8 @@ private class GameView(context: Context) : View(context) {
     }
 
     private fun stopSfxPlayback() {
-        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks)
+        val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks) +
+            listOfNotNull(jingleTrack?.let { listOf(it) })
         for (pool in pools) {
             for (track in pool) {
                 try {
@@ -575,6 +607,12 @@ private class GameView(context: Context) : View(context) {
 
     private fun releaseSfx() {
         stopSfxPlayback()
+        try {
+            jingleTrack?.release()
+        } catch (e: Exception) {
+            // Libération déjà effectuée.
+        }
+        jingleTrack = null
         val pools = listOf(enemyHitTracks, critHitTracks, playerHurtTracks)
         for (pool in pools) {
             for (track in pool) {
@@ -628,7 +666,11 @@ private class GameView(context: Context) : View(context) {
                 track.release()
                 return
             }
-            track.write(samples, 0, samples.size)
+            val written = track.write(samples, 0, samples.size)
+            if (written < samples.size) {
+                track.release()
+                return
+            }
             track.setLoopPoints(0, samples.size, -1)
             musicTrack = track
             musicRate = 0f
@@ -663,10 +705,10 @@ private class GameView(context: Context) : View(context) {
             else -> 0.97f
         }
         val targetVolume = when (screen) {
-            Screen.PLAY -> 0.62f
-            Screen.PAUSE -> 0.24f
-            Screen.OVER -> 0.34f
-            else -> 0.46f
+            Screen.PLAY -> 1f
+            Screen.PAUSE -> 0.38f
+            Screen.OVER -> 0.55f
+            else -> 0.88f
         }
         try {
             if (abs(targetRate - musicRate) > 0.001f) {
@@ -763,7 +805,7 @@ private class GameView(context: Context) : View(context) {
                 // Légère longueur variable : les notes sur les temps respirent,
                 // les réponses restent sèches et mémorisables.
                 val gate = if (beat == 0 || beat == 4) 0.92f else 0.78f
-                addTone(start, (samplesPerStep * gate).toInt(), note, 0.30f, true)
+                addTone(start, (samplesPerStep * gate).toInt(), note, 0.46f, true)
                 // Écho rythmique discret, rebouclé proprement dans la boucle.
                 val echoStart = (start + samplesPerStep * 3) % total
                 val echoLength = (samplesPerStep * 0.55f).toInt()
@@ -772,13 +814,15 @@ private class GameView(context: Context) : View(context) {
                     if (source >= total) break
                     // On ne réinjecte que la voix principale déjà écrite à cet
                     // endroit avant l'ajout des autres couches de ce pas.
-                    mix[(echoStart + i) % total] += mix[source] * 0.10f
+                    mix[(echoStart + i) % total] += mix[source] * 0.16f
                 }
             }
 
             val bassOffset = bassPattern[beat]
             if (bassOffset >= 0) {
-                addTone(start, (samplesPerStep * 0.88f).toInt(), roots[bar] + bassOffset, 0.34f, false)
+                addTone(start, (samplesPerStep * 0.88f).toInt(), roots[bar] + bassOffset, 0.46f, false)
+                // Harmonique d'octave : la basse reste audible sur le haut-parleur du téléphone.
+                addTone(start, (samplesPerStep * 0.70f).toInt(), roots[bar] + bassOffset + 12, 0.15f, true)
             }
 
             // Deux arpèges par croche, très bas dans le mix.
@@ -789,23 +833,27 @@ private class GameView(context: Context) : View(context) {
                     start + half * samplesPerStep / 2,
                     (samplesPerStep * 0.42f).toInt(),
                     arpNote,
-                    0.075f,
+                    0.13f,
                     true
                 )
             }
 
             if (beat == 0 || beat == 4 || ((bar == 3 || bar == 7) && beat == 7)) {
-                addDrum(start, true, 0.42f)
+                addDrum(start, true, 0.58f)
             }
-            if (beat == 2 || beat == 6) addDrum(start, false, 0.20f)
-            if (beat % 2 == 1) addDrum(start, false, 0.055f)
+            if (beat == 2 || beat == 6) addDrum(start, false, 0.30f)
+            if (beat % 2 == 1) addDrum(start, false, 0.10f)
         }
 
         var peak = 0.001f
         for (v in mix) peak = max(peak, abs(v))
         val gain = min(1f, 0.92f / peak)
         return ShortArray(total) { i ->
-            (mix[i] * gain).coerceIn(-1f, 1f).times(32767f).toInt().toShort()
+            // Saturation douce : on remonte le niveau moyen, pas seulement
+            // les crêtes, pour que la boucle s'entende vraiment.
+            val v = mix[i] * gain * 1.55f
+            val saturated = v * 1.18f / (1f + abs(v) * 0.55f)
+            saturated.coerceIn(-1f, 1f).times(32767f).toInt().toShort()
         }
     }
 
@@ -1699,6 +1747,7 @@ private class GameView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (soundOn) ensureMusic()
                 val idx = event.actionIndex
                 val x = event.getX(idx)
                 val y = event.getY(idx)
@@ -1783,7 +1832,7 @@ private class GameView(context: Context) : View(context) {
                 saveMeta()
                 if (soundOn) {
                     ensureMusic()
-                    playTone(ToneGenerator.TONE_PROP_ACK, 90)
+                    playStartJingle()
                 } else {
                     stopMusic()
                     stopSfxPlayback()
@@ -1941,7 +1990,8 @@ private class GameView(context: Context) : View(context) {
             canvas, RectF(cx - bw / 2f, h * 0.52f + 154f * u, cx + bw / 2f, h * 0.52f + 204f * u),
             "sound", if (soundOn) "♪  SON : OUI" else "♪  SON : NON", 0xFF1B123F.toInt(), 0xFFCFC4FF.toInt(), 16f
         )
-        text(canvas, "Une partie dure 2 minutes. La suivante aussi.", cx, h - 34f * u, 14f * u, 0xFF9B8FD6.toInt(), false)
+        text(canvas, "Une partie dure 2 minutes. La suivante aussi.", cx, h - 56f * u, 14f * u, 0xFF9B8FD6.toInt(), false)
+        text(canvas, "v1.3  •  ♪ musique + impacts renforcés", cx, h - 30f * u, 13f * u, 0xFF7DF2FF.toInt(), true)
         drawFx(canvas)
     }
 
